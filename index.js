@@ -193,8 +193,9 @@ Return ONLY one JSON object (no markdown fences, no commentary) of this shape:
     "engineerNames": [string],         // names written as the claimant(s)
     "billDate": "YYYY-MM-DD" | null,
     "receivedByAccounts": "YYYY-MM-DD" | null, // "received" stamp / date written by accounts, if any
-    "advance": number | null,
+    "advance": number | null,          // advance taken from office, read carefully (often 3,000 / 5,000 / 7,000 / 15,000)
     "writtenTotal": number | null,     // grand total as the engineer wrote it
+    "balanceWritten": number | null,   // balance written at the bottom (minus = engineer refunds); advance + balance should equal total
     "totalInWords": string | null,
     "rows": [{
       "date": "YYYY-MM-DD" | null,
