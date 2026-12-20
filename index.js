@@ -3,7 +3,7 @@ const cors = require('cors');
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '20mb' }));
+app.use(express.json({ limit: '40mb' }));
 
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5';
@@ -171,6 +171,102 @@ app.post('/api/extract', async (req, res) => {
     }
 
     return res.json({ items, document });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Unexpected server error.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// SUBA Service & TA portal: read engineers' handwritten TA bills, service
+// reports and tickets from photos / scanned pages (added 20 Dec 2026).
+// Same ANTHROPIC_API_KEY as the stock scan. Body: { images: [{mimeType, base64Data}] }
+// ---------------------------------------------------------------------------
+const TA_PROMPT = `These pages are a SUBA Kitchen System and Solutionz service engineer's paperwork for one or more
+trips: the handwritten "TA bill" / travelling expenses sheet(s), the service report(s) (often pink, numbered SR),
+and the tickets / receipts stuck behind them (train e-tickets, bus tickets, lodge bills, auto receipts, purchase bills).
+Pages are numbered from 1 in the order given.
+
+Return ONLY one JSON object (no markdown fences, no commentary) of this shape:
+{
+  "taSheets": [{
+    "pages": [number],                 // page numbers of this TA sheet (a sheet can run to 2 pages)
+    "engineerNames": [string],         // names written as the claimant(s)
+    "billDate": "YYYY-MM-DD" | null,
+    "receivedByAccounts": "YYYY-MM-DD" | null, // "received" stamp / date written by accounts, if any
+    "advance": number | null,
+    "writtenTotal": number | null,     // grand total as the engineer wrote it
+    "totalInWords": string | null,
+    "rows": [{
+      "date": "YYYY-MM-DD" | null,
+      "srNo": string | null,
+      "customer": string | null,       // customer / purpose of the visit for this row
+      "from": string | null, "to": string | null,
+      "mode": string | null,           // train / bus / AC bus / auto / share auto / rapido / metro / bike km / lodge ...
+      "km": number | null,             // when the row is own-bike kilometres
+      "travel": number | null,         // train / bus fare column
+      "local": number | null,          // local conveyance column
+      "stay": number | null,           // lodging column
+      "da": number | null,             // DA / food column
+      "other": number | null,          // other expenses column
+      "rowTotal": number | null,       // the row total as written
+      "note": string | null            // remarks on the row, e.g. "no ticket", "MD approval", "2 persons", "night work"
+    }],
+    "accountsMarks": string | null     // anything written in another hand by accounts (corrections, ticks, "?")
+  }],
+  "serviceReports": [{
+    "page": number, "srNo": string | null, "date": "YYYY-MM-DD" | null, "customer": string | null, "place": string | null,
+    "contact": string | null, "brand": string | null, "model": string | null, "serial": string | null,
+    "callType": string | null, "complaint": string | null, "workDone": string | null, "spares": string | null,
+    "timeIn": "HH:MM" | null, "timeOut": "HH:MM" | null, "engineers": [string], "customerSignName": string | null,
+    "jobStatus": string | null
+  }],
+  "tickets": [{
+    "page": number, "kind": "train" | "bus" | "lodge" | "auto" | "metro" | "purchase" | "other",
+    "date": "YYYY-MM-DD" | null, "from": string | null, "to": string | null, "amount": number | null,
+    "classOrType": string | null,      // e.g. 3A, SL, Tatkal, AC sleeper
+    "passengers": [string], "vendor": string | null
+  }],
+  "unreadable": [string]               // anything you could not read but which matters
+}
+
+Rules:
+- Use null for anything not shown or not readable. Do not guess numbers; read them exactly as written.
+- Numbers are plain numbers (no Rs, no commas). Dates are DD/MM in India: convert to YYYY-MM-DD; if the year
+  is not written take it from the nearest date on the same sheet.
+- Copy each TA sheet row as written, even if the arithmetic is wrong - the portal checks the sums itself.
+- If a value is struck out and replaced, use the replacement and mention the change in "note".`;
+
+app.post('/api/extract-ta', async (req, res) => {
+  try {
+    if (!ANTHROPIC_API_KEY) {
+      return res.status(500).json({ error: 'Server is missing ANTHROPIC_API_KEY. Set it in Render environment variables.' });
+    }
+    const images = (req.body && req.body.images) || [];
+    if (!Array.isArray(images) || !images.length || images.length > 40) {
+      return res.status(400).json({ error: 'Send 1 to 40 images.' });
+    }
+    const content = [];
+    images.forEach((im, i) => {
+      content.push({ type: 'text', text: `Page ${i + 1}:` });
+      content.push({ type: 'image', source: { type: 'base64', media_type: im.mimeType || 'image/jpeg', data: im.base64Data } });
+    });
+    content.push({ type: 'text', text: TA_PROMPT });
+    const response = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: MODEL, max_tokens: 16000, messages: [{ role: 'user', content }] }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      return res.status(response.status).json({ error: data?.error?.message || 'AI extraction request failed.' });
+    }
+    const textBlock = (data.content || []).find((b) => b.type === 'text');
+    if (!textBlock) return res.status(502).json({ error: 'No text returned from AI model.' });
+    try {
+      return res.json(JSON.parse(stripCodeFences(textBlock.text)));
+    } catch (e) {
+      return res.status(502).json({ error: 'Could not parse AI response as JSON.', raw: textBlock.text });
+    }
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Unexpected server error.' });
   }
